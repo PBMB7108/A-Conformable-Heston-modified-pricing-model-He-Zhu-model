@@ -1,0 +1,115 @@
+import os
+import numpy as np
+import pandas as pd
+from scipy.integrate import quad
+from scipy.optimize import minimize
+import warnings
+
+warnings.filterwarnings("ignore")
+
+def calcular_precio(S, v, t, T, K, r, sigma, rho, alpha, lambda1, lambda2):
+    tau = (T - t) / 252
+    if tau <= 0 or S <= 0 or K <= 0 or sigma <= 0:
+        return 0.0
+    x = np.log(S)
+
+    def C_D(phi, j):
+        bj = rho * sigma * (2 - j)
+        A = bj + lambda1 + 1j * phi * rho * sigma
+        d_sqr = A**2 - sigma**2 * (2 * (-1)**j / 2 * 1j * phi - phi**2)
+        d = 2 * alpha * np.sqrt(np.abs(d_sqr) + 0j)
+        g = (2 * alpha * A - d) / (2 * alpha * A + d)
+        z = d * tau
+        z = np.clip(np.real(z), -700, 700)
+        exp_d_tau = np.exp(z)
+        denom = np.where(np.abs(1 - g * exp_d_tau) < 1e-10, 1e-10, 1 - g * exp_d_tau)
+        div_term = (1 - g * exp_d_tau) / (1 - g)
+        p = (d - 2 * alpha * A) * tau - 2 * np.log(div_term)
+        C = r * 1j * phi * tau + (alpha * (2 * alpha - 1) / (4 * alpha**2)) * p
+        D = ((d - 2 * alpha * A) / (4 * alpha**2 * sigma**2)) * ((1 - exp_d_tau) / denom)
+        return C, D
+
+    def Pj(j):
+        def integrand(phi):
+            try:
+                C, D = C_D(phi, j)
+                f = np.exp(C + D * v**alpha + 1j * phi * x)
+                return np.real(np.exp(-1j * phi * np.log(K)) * f / (1j * phi))
+            except:
+                return 0.0
+        val, _ = quad(integrand, 1e-3, 25, limit=60, epsabs=1e-6, epsrel=1e-6)
+        return 0.5 + val / np.pi
+
+    try:
+        P1 = Pj(1)
+        P2 = Pj(2)
+        precio = S * P1 - K * np.exp(-r * tau) * P2
+        return max(precio, 1e-6)
+    except:
+        return 0.0
+
+def objective(params, S, v, t, T, K, r, sigma, rho):
+    alpha, lambda1, lambda2 = params
+    if not (0.01 < alpha < 0.99):
+        return 1e6
+    try:
+        price = calcular_precio(S, v, t, T, K, r, sigma, rho, alpha, lambda1, lambda2)
+        return -price if price > 0 else 1e6
+    except:
+        return 1e6
+
+archivos = ["entrada_empresas_1.xlsx", "entrada_empresas_2.xlsx", "entrada_empresas_3.xlsx", "entrada_empresas_4.xlsx"]
+
+for archivo_entrada in archivos:
+    print(f"==== Procesando archivo: {archivo_entrada} ====")
+    param_df = pd.read_excel(archivo_entrada, sheet_name="Parametros")
+    escenarios_df = pd.read_excel(archivo_entrada, sheet_name="Escenarios")
+    param_por_empresa = param_df.set_index("Empresa").T.to_dict()
+    empresas = escenarios_df["Empresa"].unique().tolist()
+
+    for empresa in empresas:
+        print(f"[EMPRESA] Procesando: {empresa}")
+        if empresa not in param_por_empresa:
+            print(f"[!] No se encontró en parámetros: {empresa}")
+            continue
+
+        params = param_por_empresa[empresa]
+        S, v, t, r, sigma, rho = params["S"], params["v"], params["t"], params["r"], params["sigma"], params["rho"]
+        sigma = max(sigma, 1e-4)
+        v = max(v, 1e-5)
+        escenarios = escenarios_df[escenarios_df["Empresa"] == empresa]
+        resultados = []
+
+        for _, fila in escenarios.iterrows():
+            T, K = fila["T"], fila["K"]
+            try:
+                res = minimize(lambda p: objective(p, S, v, t, T, K, r, sigma, rho),
+                               x0=[0.6, -1.0, 0.5],
+                               bounds=[(0.01, 0.99), (-10, 10), (-10, 10)],
+                               method="L-BFGS-B",
+                               options={"maxiter": 200, "ftol": 1e-7, "gtol": 1e-7, "disp": False})
+                if res.success:
+                    alpha_opt, lambda1_opt, lambda2_opt = res.x
+                    precio = calcular_precio(S, v, t, T, K, r, sigma, rho, alpha_opt, lambda1_opt, lambda2_opt)
+                    precio = max(precio, 1e-6)
+                else:
+                    raise ValueError("Optimización fallida")
+            except Exception as e:
+                print(f"[!] Error en T={T}, K={K} — {e}")
+                alpha_opt, lambda1_opt, lambda2_opt = None, None, None
+                precio = "Error"
+
+            resultados.append({
+                "Empresa": empresa,
+                "T": T,
+                "K": K,
+                "Precio": precio,
+                "Alpha": alpha_opt,
+                "Lambda1": lambda1_opt,
+                "Lambda2": lambda2_opt
+            })
+
+        df_out = pd.DataFrame(resultados)
+        nombre_archivo = f"resultados_empresa_{empresa.replace(' ', '_')}_{archivo_entrada.replace('.xlsx', '')}.xlsx"
+        df_out.to_excel(nombre_archivo, index=False)
+        print(f"[OK] Guardado: {nombre_archivo}\n")
